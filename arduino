@@ -1,0 +1,332 @@
+THIS IS FOR THE ARDIUNO!
+
+
+
+/*
+ * Razor E90 Scooter Dashboard
+ * Board: ESP32-2432S028 ("Cheap Yellow Display")
+ *
+ * BEFORE FLASHING:
+ *   1. Install these libraries via Arduino Library Manager:
+ *        - TFT_eSPI (Bodmer)
+ *        - XPT2046_Touchscreen (Paul Stoffregen)
+ *        - lvgl (v8.3.x — must match what SquareLine exported)
+ *   2. Copy User_Setup.h into your TFT_eSPI library folder (overwrite existing)
+ *   3. Copy lv_conf.h into your lvgl library folder
+ *   4. Copy your SquareLine-exported ui.c, ui.h, ui_helpers.c/h,
+ *      ui_events.h, and the screens/ folder into THIS sketch folder
+ *      (same folder as this .ino file)
+ *   5. Copy secrets.h.example to secrets.h in this same folder and
+ *      fill in your own WiFi SSID/password and lock screen PIN.
+ *      (secrets.h is gitignored — never committed)
+ *   6. Board settings in Arduino IDE:
+ *        Board: "ESP32 Dev Module"
+ *        Partition Scheme: "Default" (or "Huge APP" if flash is tight)
+ *        PSRAM: "Disabled" (this board doesn't have PSRAM)
+ *
+ * FLASHING NOTE:
+ *   This board can lose connection partway through a normal Arduino
+ *   IDE upload ("chip stopped responding" at a consistent point,
+ *   e.g. 65536 bytes in) due to power draw during sustained writes.
+ *   If that happens, use flash_chunked.ps1 (included in this repo)
+ *   instead, which flashes in small chunks with brief pauses.
+ *
+ * WIRING:
+ *   Hall sensor signal -> GPIO 27 (interrupt pin)
+ *
+ *   Battery voltage divider -> GPIO 35 (ADC input)
+ *     Battery+ ---[R1: 100kΩ]---+---[R2: 22kΩ]--- Battery- / GND
+ *                                |
+ *                            GPIO 35
+ *     Both resistors 1/4W is plenty (barely any current flows).
+ *     Recommended extra safety: add a 3.3V zener diode from GPIO35
+ *     to GND (cathode toward the pin) to clamp any voltage spike
+ *     before it reaches the ESP32. A small 100nF ceramic capacitor
+ *     from GPIO35 to GND also helps smooth out noise.
+ *
+ * FEATURES:
+ *   - Speedometer (hall sensor), battery %, WiFi/NTP clock
+ *   - PIN-lock screen on boot + after 30s inactivity (lock_screen.h)
+ *   - Snake mini-game, launched from an icon on the dashboard (snake_game.h)
+ */
+
+#include <lvgl.h>
+#include <TFT_eSPI.h>
+#include <XPT2046_Touchscreen.h>
+#include <SPI.h>
+#include <WiFi.h>
+#include <time.h>
+#include "ui.h"          // from your SquareLine export
+#include "secrets.h"     // WiFi credentials + lock PIN (not committed to git)
+#include "lock_screen.h"
+#include "snake_game.h"
+
+// ---------- WiFi (only used briefly on boot to fetch the time) ----------
+// SSID/password now come from secrets.h — see secrets.h.example
+static const char* WIFI_SSID_VAL     = WIFI_SSID;
+static const char* WIFI_PASSWORD_VAL = WIFI_PASSWORD;
+
+// This POSIX TZ string handles the automatic switch between CST and
+// CDT (daylight saving) for the US Central timezone. Adjust for your
+// own timezone if you build this elsewhere — see:
+// https://github.com/nayarsystems/posix_tz_db for other TZ strings.
+static const char* TIMEZONE = "CST6CDT,M3.2.0,M11.1.0";
+static const char* NTP_SERVER = "pool.ntp.org";
+
+bool timeIsSynced = false;
+
+// ---------- Display ----------
+TFT_eSPI tft = TFT_eSPI();
+
+static const uint16_t SCREEN_W = 320;
+static const uint16_t SCREEN_H = 240;
+
+static lv_disp_draw_buf_t draw_buf;
+static lv_color_t buf1[SCREEN_W * 30];   // partial buffer, ~30 lines tall
+
+// ---------- Touch (separate SPI bus from display) ----------
+#define XPT2046_CS   33
+#define XPT2046_IRQ  36
+SPIClass touchSPI = SPIClass(HSPI);
+XPT2046_Touchscreen touchscreen(XPT2046_CS, XPT2046_IRQ);
+
+// Raw touch calibration — you WILL need to adjust these after
+// first boot by printing raw x/y and touching the corners.
+static const int TOUCH_MIN_X = 200;
+static const int TOUCH_MAX_X = 3800;
+static const int TOUCH_MIN_Y = 200;
+static const int TOUCH_MAX_Y = 3800;
+
+// ---------- Hall sensor (speed) ----------
+#define HALL_PIN 27
+volatile uint32_t hallPulseCount = 0;
+uint32_t lastSpeedCalcMs = 0;
+float currentSpeedMph = 0.0f;
+
+// !! PLACEHOLDER — measure your actual wheel diameter and adjust !!
+static const float WHEEL_DIAMETER_INCHES = 8.0f;
+static const float WHEEL_CIRCUMFERENCE_MI =
+    (WHEEL_DIAMETER_INCHES * 3.14159265f) / 63360.0f; // inches -> miles
+
+void IRAM_ATTR hallISR() {
+  hallPulseCount++;
+}
+
+// ---------- Battery voltage ----------
+#define BATTERY_ADC_PIN 35
+uint32_t lastBatteryReadMs = 0;
+
+// Voltage divider: Battery+ --[R1 100k]-- ADC_PIN --[R2 22k]-- GND
+// Ratio = (R1+R2)/R2 = 122k/22k = 5.545
+// At 16V (safety ceiling) the ADC sees ~2.89V — safely under its 3.3V max.
+static const float DIVIDER_RATIO = 5.545f;
+static const float ADC_REF_VOLTAGE = 3.3f;
+static const int   ADC_MAX_VALUE = 4095;
+
+// Simple rolling average to smooth out noisy ADC readings
+static const int BATTERY_SAMPLE_COUNT = 10;
+
+// E90 battery is 12V lead-acid. Rough (non-linear) discharge range:
+static const float BATTERY_EMPTY_V = 10.5f; // don't discharge SLA batteries below this
+static const float BATTERY_FULL_V  = 12.6f; // resting voltage at full charge
+
+// ---------- LVGL display flush ----------
+void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color_p) {
+  uint32_t w = (area->x2 - area->x1 + 1);
+  uint32_t h = (area->y2 - area->y1 + 1);
+
+  tft.startWrite();
+  tft.setAddrWindow(area->x1, area->y1, w, h);
+  tft.pushColors((uint16_t *)&color_p->full, w * h, true);
+  tft.endWrite();
+
+  lv_disp_flush_ready(disp);
+}
+
+// ---------- LVGL touch read ----------
+void my_touchpad_read(lv_indev_drv_t *indev_driver, lv_indev_data_t *data) {
+  if (touchscreen.tirqTouched() && touchscreen.touched()) {
+    TS_Point p = touchscreen.getPoint();
+
+    int x = map(p.x, TOUCH_MIN_X, TOUCH_MAX_X, 0, SCREEN_W);
+    int y = map(p.y, TOUCH_MIN_Y, TOUCH_MAX_Y, 0, SCREEN_H);
+
+    data->point.x = constrain(x, 0, SCREEN_W - 1);
+    data->point.y = constrain(y, 0, SCREEN_H - 1);
+    data->state = LV_INDEV_STATE_PRESSED;
+
+    lock_screen_notify_activity(); // only counts as activity on a real touch
+  } else {
+    data->state = LV_INDEV_STATE_RELEASED;
+  }
+}
+
+// ---------- Speed calculation ----------
+void updateSpeed() {
+  uint32_t now = millis();
+  uint32_t elapsedMs = now - lastSpeedCalcMs;
+
+  if (elapsedMs >= 500) { // recalc twice a second
+    noInterrupts();
+    uint32_t pulses = hallPulseCount;
+    hallPulseCount = 0;
+    interrupts();
+
+    // 1 pulse per wheel revolution (single magnet). If you mount
+    // more magnets, divide by the magnet count here.
+    float revolutions = pulses;
+    float miles = revolutions * WHEEL_CIRCUMFERENCE_MI;
+    float hours = elapsedMs / 3600000.0f;
+
+    currentSpeedMph = (hours > 0) ? (miles / hours) : 0.0f;
+
+    lastSpeedCalcMs = now;
+
+    int speedInt = (int)(currentSpeedMph + 0.5f);
+    if (speedInt > 10) speedInt = 10; // clamp to arc's max range
+    lv_arc_set_value(ui_SpeedArc, speedInt);
+    lv_label_set_text_fmt(ui_SpeedLabel, "%d", speedInt);
+  }
+}
+
+// ---------- Clock (WiFi + NTP sync on boot, then free-runs) ----------
+uint32_t lastClockUpdateMs = 0;
+
+void syncTimeFromWiFi() {
+  WiFi.begin(WIFI_SSID_VAL, WIFI_PASSWORD_VAL);
+  Serial.print("Connecting to WiFi for time sync");
+
+  uint32_t startAttempt = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 10000) {
+    delay(300);
+    Serial.print(".");
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\nWiFi connected, fetching time...");
+    configTzTime(TIMEZONE, NTP_SERVER);
+
+    struct tm timeinfo;
+    if (getLocalTime(&timeinfo, 10000)) {
+      timeIsSynced = true;
+      Serial.println("Time synced successfully.");
+    } else {
+      Serial.println("Failed to get time from NTP server.");
+    }
+
+    // Done syncing — turn WiFi off to save power on a battery-powered scooter
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+  } else {
+    Serial.println("\nWiFi connection failed — clock will not be available this ride.");
+  }
+}
+
+void updateClock() {
+  if (!timeIsSynced) return;
+
+  uint32_t now = millis();
+  if (now - lastClockUpdateMs >= 1000) { // check once a second
+    lastClockUpdateMs = now;
+
+    struct tm timeinfo;
+    if (getLocalTime(&timeinfo, 0)) {
+      char buf[16];
+      // %I = 12-hour, %M = minutes (no AM/PM)
+      strftime(buf, sizeof(buf), "%I:%M", &timeinfo);
+
+      // Strip a leading zero (e.g. "09:15" -> "9:15")
+      const char* display = (buf[0] == '0') ? buf + 1 : buf;
+
+      lv_label_set_text(ui_clocklabel, display);
+    }
+  }
+}
+
+// ---------- Battery calculation ----------
+void updateBattery() {
+  uint32_t now = millis();
+
+  if (now - lastBatteryReadMs >= 2000) { // recalc every 2s
+    // Average several samples to smooth out electrical noise
+    // (motor controllers are noisy neighbors for analog readings)
+    long sum = 0;
+    for (int i = 0; i < BATTERY_SAMPLE_COUNT; i++) {
+      sum += analogRead(BATTERY_ADC_PIN);
+      delayMicroseconds(200);
+    }
+    int raw = sum / BATTERY_SAMPLE_COUNT;
+
+    float pinVoltage = (raw / (float)ADC_MAX_VALUE) * ADC_REF_VOLTAGE;
+    float batteryVoltage = pinVoltage * DIVIDER_RATIO;
+
+    float pct = (batteryVoltage - BATTERY_EMPTY_V) /
+                (BATTERY_FULL_V - BATTERY_EMPTY_V) * 100.0f;
+    pct = constrain(pct, 0.0f, 100.0f);
+
+    lv_bar_set_value(ui_BatteryBar, (int)pct, LV_ANIM_OFF);
+    lv_label_set_text_fmt(ui_BatteryLabel, "%d%%", (int)pct);
+
+    lastBatteryReadMs = now;
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  // ---- Display ----
+  tft.begin();
+  tft.invertDisplay(false); // this panel needs inversion OFF for correct colors
+  tft.setRotation(1); // landscape — adjust 0-3 if orientation is wrong
+
+  lv_init();
+
+  static lv_disp_drv_t disp_drv;
+  lv_disp_draw_buf_init(&draw_buf, buf1, NULL, SCREEN_W * 30);
+  lv_disp_drv_init(&disp_drv);
+  disp_drv.hor_res = SCREEN_W;
+  disp_drv.ver_res = SCREEN_H;
+  disp_drv.flush_cb = my_disp_flush;
+  disp_drv.draw_buf = &draw_buf;
+  lv_disp_drv_register(&disp_drv);
+
+  // ---- Touch ----
+  touchSPI.begin(25, 39, 32, XPT2046_CS); // CLK, MISO, MOSI, CS
+  touchscreen.begin(touchSPI);
+  touchscreen.setRotation(1);
+
+  static lv_indev_drv_t indev_drv;
+  lv_indev_drv_init(&indev_drv);
+  indev_drv.type = LV_INDEV_TYPE_POINTER;
+  indev_drv.read_cb = my_touchpad_read;
+  lv_indev_drv_register(&indev_drv);
+
+  // ---- Hall sensor ----
+  pinMode(HALL_PIN, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(HALL_PIN), hallISR, FALLING);
+
+  // ---- Battery ADC ----
+  pinMode(BATTERY_ADC_PIN, INPUT);
+  analogReadResolution(12);
+
+  // ---- Your SquareLine dashboard ----
+  ui_init();
+  lock_screen_init();
+  lock_screen_show();   // start locked on boot
+  snake_game_init();
+
+  lastSpeedCalcMs = millis();
+  lastBatteryReadMs = millis();
+
+  // ---- Clock: sync once on boot, then free-run off millis() ----
+  syncTimeFromWiFi();
+}
+
+void loop() {
+  lv_timer_handler();
+  updateSpeed();
+  updateBattery();
+  updateClock();
+  lock_screen_check_inactivity();
+  delay(5);
+}
